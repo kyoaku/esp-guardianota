@@ -1,45 +1,50 @@
 /**
  * @file guardian_ota.h
  * @author Kyoaku
- * @brief ESP32 - GUARDIAN_OTA: Resilient OTA update system.
- * 
- * Copyright (c) 2026 Kyoaku
- * 
- * Licensed under the MIT License.
- * See LICENSE file in the project root for full license information.
  */
 
 #pragma once
 #include <WebServer.h>
-#include <WiFi.h> // For WiFi.mode, WiFi.begin, etc.
-#include <Update.h> // For Update.begin, Update.write, Update.end
-#include <Preferences.h> // For WiFi credentials management
-
-// Define constants for WiFi and AP mode
-#define WIFI_NAMESPACE "wifi_creds"
-#define STA_TIMEOUT_MS 15000 // 15 seconds for STA connection
-#define AP_SSID "ESP_RECOVERY_AP"
-#define AP_PASSWORD "12345678" // Default AP password
-#define DEFAULT_WIFI_SSID "YOUR_SSID" // Default STA SSID if not set
-#define DEFAULT_WIFI_PASSWORD "YOUR_PASSWORD" // Default STA password if not set
+#include <WiFi.h>
+#include <Update.h>
+#include <Preferences.h>
+#include <Adafruit_NeoPixel.h>
+#include <DNSServer.h>
+#include "config.h"
 
 class GuardianOTA {
 public:
-    GuardianOTA();
+    // Ajout de flashDuration (par défaut 50ms)
+    GuardianOTA(int ledPin = NEOPIXEL_PIN, bool isRgb = true, uint8_t brightness = 50, uint16_t flashDuration = 50);
     void begin();
     void loop();
 
 private:
     WebServer _server;
+    DNSServer _dnsServer;
+    Adafruit_NeoPixel _pixel;
+    int _ledPin;
+    uint8_t _brightness;
+    uint16_t _flashDuration;
+    bool _isRgb;
+    bool _isApMode;
+    bool _isStaConnected;
+    unsigned long _lastBlinkTime;
+    bool _ledState;
 
     // WiFi Management
     bool _wifiConnect();
     void _wifiStartAp();
     void _wifiInitDefaultsIfNeeded();
 
+    // LED Management
+    void _setPixelColor(uint32_t color);
+    void _blink(uint32_t color, unsigned long interval = 500);
+
     // Web Server Handlers
     void _handleRoot();
-    void _handleUpdate(); // For processing the POST request, uses OTA functions
+    void _handleNotFound();
+    void _handleUpdate();
 
     // OTA Management
     void _otaHandleUpload();

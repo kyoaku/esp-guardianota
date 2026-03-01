@@ -1,21 +1,18 @@
-/**
- * @file main.cpp
- * @author Kyoaku
- * @brief Main entry point for the ESP32 Guardian OTA template.
- * 
- * Copyright (c) 2026 Kyoaku
- * 
- * Licensed under the MIT License.
- * See LICENSE file in the project root for full license information.
- */
-
 #include <Arduino.h>
 #include "guardian_ota.h"
 
-GuardianOTA ota_system;
+/**
+ * Paramètres du constructeur GuardianOTA :
+ * 1. Pin de la LED (ex: 48 pour NeoPixel S3)
+ * 2. est-ce une LED RGB NeoPixel ? (true/false)
+ * 3. Luminosité (0-255)
+ * 4. Durée du flash en millisecondes (ex: 20ms pour économiser l'énergie)
+ */
+GuardianOTA ota_system(48, true, 10, 200); 
 
 void setup()
 {
+    // La lib gère l'initialisation série et les délais
     ota_system.begin();
 }
 

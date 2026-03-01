@@ -1,193 +1,126 @@
-# ESP32 - GUARDIAN_OTA [ WORK IN PROGRESS ]
+# ESP32 - GUARDIAN_OTA (Framework de Résilience)
 
-## 1. Vue d'ensemble
+## 1. Philosophie du Projet
 
-Ce projet est un template de base pour une application ESP32 conçue autour d'un système de mise à jour à distance (OTA - Over-The-Air) robuste et sécurisé. Il implémente une architecture à plusieurs niveaux de sûreté pour garantir qu'un appareil sur le terrain ne puisse quasiment jamais être rendu inopérable ("brické") suite à une mise à jour logicielle.
+**GuardianOTA** n'est pas une simple bibliothèque de mise à jour ; c'est un **socle de survie** (Recovery Layer) pour vos projets ESP32. 
 
-L'objectif est de fournir une base solide et fiable pour des projets professionnels et industriels.
+L'idée centrale est le **cloisonnement total** : le système de secours (GuardianOTA) réside dans une partition isolée (`recovery`), tandis que votre application métier vit dans les partitions `ota_0` et `ota_1`. Si votre application métier crash, bugue ou perd sa connexion, le "Gardien" est toujours là, prêt à reprendre la main pour permettre une réparation à distance.
 
-## 2. Architecture et Concepts Clés
+## 2. Architecture de Cloisonnement (Air-Gap Logiciel)
 
-La robustesse de ce système repose sur une organisation spécifique des partitions de la flash et une logique de démarrage intelligente.
+La robustesse repose sur la table de partitions (`partitions.csv`) :
 
-### 2.1. Organisation des Partitions
+*   **Partition `recovery` (Factory) :** Contient le Framework GuardianOTA. C'est l'environnement de secours "invulnérable".
+*   **Partitions `ota_0` / `ota_1` (Application métier) :** Ici vit votre code final. **Liberté totale** (votre propre serveur, vos pins, votre logique).
+*   **Partition `otadata` :** L'aiguilleur qui indique au bootloader sur quelle partition démarrer.
 
-Nous utilisons une table de partition personnalisée (`partitions.csv`) pour créer plusieurs zones distinctes dans la mémoire flash :
 
-```csv
-# Name,   Type, SubType, Offset,   Size
-nvs,       data, nvs,     0x9000,   0x6000     ; Pour le stockage non-volatile (ex: config wifi)
-otadata,   data, ota,     0xF000,   0x2000     ; Mémorise quelle application OTA doit démarrer
-recovery,  app,  factory, 0x20000,  0x180000   ; Application de SECOURS (failsafe)
-ota_0,     app,  ota_0,   0x1A0000, 0x180000   ; Partition pour l'application principale (version A)
-ota_1,     app,  ota_1,   0x320000, 0x180000   ; Partition pour l'application principale (version B)
-spiffs,    data, spiffs,  0x4A0000, 0xB60000   ; Système de fichiers
+## 3. Sécurité et auto-correction
+
+Le système intègre une double protection pour garantir l'intégrité de vos mises à jour :
+
+### Double Filtrage des Uploads
+1.  **Frontend (UI)** : Une vérification JavaScript bloque tout fichier n'ayant pas l'extension `.bin`.
+2.  **Backend (Lib)** : Le framework vérifie le **Magic Byte (`0xE9`)** au tout début du transfert. Si le fichier n'est pas un binaire Espressif valide, l'upload est instantanément rejeté.
+
+### Architecture Auto-Correctrice
+Même si un fichier corrompu ou malveillant parvenait à contourner ces sécurités :
+*   **Échec du Boot** : Au redémarrage, le bootloader détectera que la partition OTA ne contient pas d'application bootable valide (checksum/signature incorrects).
+*   **Fallback Automatique** : Ne trouvant aucune application métier fonctionnelle, l'ESP32 se rabattra **automatiquement** sur la partition `recovery` (GuardianOTA).
+*   **Réparation Infaillible** : Vous retrouverez toujours l'interface de secours pour écraser le fichier erroné par un firmware correct. **L'appareil est virtuellement impossible à "bricker".**
+
+
+## 4. Comment activer le mode recovery manuellement ?
+
+C'est une étape capitale pour le développement : comment quitter votre application principale pour revenir à l'interface de GuardianOTA et faire une nouvelle mise à jour OTA ?
+
+### Méthode : La fonction `forceRecoveryMode()`
+Ajoutez ce snippet dans votre application principale (`ota_0`/`ota_1`). Vous pouvez alors déclencher le retour en secours via n'importe quel événement.
+
+```cpp
+#include "esp_ota_ops.h"
+
+// Fonction à copier-coller dans votre application principale (OTA_0 ou OTA_1)
+void forceRecoveryMode() {
+    const esp_partition_t* factory_partition = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL
+    );
+
+    if (factory_partition != NULL) {
+        // Indique au bootloader de démarrer sur la partition Recovery au prochain reboot
+        esp_ota_set_boot_partition(factory_partition);
+        ESP.restart();
+    }
+}
 ```
 
-- **`recovery` (subtype: factory):** Contient un firmware minimaliste dont le seul but est de permettre une mise à jour via une interface web. C'est le dernier recours.
-- **`ota_0` / `ota_1`:** Deux partitions interchangeables pour l'application principale. Pendant qu'une version tourne sur `ota_0`, la mise à jour se fait sur `ota_1`, et vice-versa.
-- **`otadata`:** Une petite partition qui agit comme un "aiguilleur" pour le bootloader, lui indiquant s'il doit démarrer sur `ota_0` ou `ota_1`.
+### Exemples d'usages concrets :
 
-### 2.2. Logique de Démarrage et Failsafe
-
-Le système est conçu avec plusieurs couches de sécurité :
-
-1.  **Démarrage Normal :** Le bootloader consulte `otadata` et lance l'application principale valide (`ota_0` ou `ota_1`).
-2.  **Échec de Mise à Jour (Rollback) :** Si une nouvelle mise à jour est défectueuse et provoque des crashs répétés (détectés par le watchdog), le bootloader le constate car le firmware n'a pas pu se marquer comme "valide". Il **revient automatiquement** à la version précédente qui fonctionnait.
-3.  **Échec Critique (Fallback) :** Dans le cas extrême où `ota_0` et `ota_1` sont toutes les deux corrompues, le bootloader ne trouve aucune application valide. Il se rabat alors sur l'application de type `factory` : notre partition **`recovery`**.
-
-## 3. Fonctionnement
-
-### 3.1. Premier Flashage
-
-Lors du tout premier flashage de l'ESP32, le firmware de ce projet est écrit spécifiquement sur la partition `recovery`. Le fichier `platformio.ini` est configuré pour cela :
-
-```ini
-board_build.partitions = partitions.csv
-#flash in Recovery_partition
-upload_flags = --offset 0x20000
+#### A. Via un bouton physique "Maintenance"
+Utile pour un accès direct sur l'appareil sans passer par le réseau.
+```cpp
+void setup() {
+    pinMode(14, INPUT_PULLUP); // Bouton relié au GPIO 14
+    if (digitalRead(14) == LOW) {
+        forceRecoveryMode(); // On force le mode recovery si le bouton est pressé
+    }
+}
 ```
 
-Au premier démarrage, comme `ota_0` et `ota_1` sont vides, le bootloader se rabat immédiatement sur `recovery` et lance ce firmware.
+#### B. Via votre propre interface Web (Admin Dashboard)
+Si vous avez créé votre propre serveur web dans l'application principale, vous pouvez ajouter une route pour déclencher le mode recovery à distance.
+```cpp
+// Exemple avec WebServer.h
+server.on("/admin/maintenance", HTTP_GET, []() {
+    server.send(200, "text/plain", "Rebooting to Recovery Mode...");
+    delay(1000);
+    forceRecoveryMode();
+});
+```
 
-### 3.2. Le Mode "Recovery"
+## 5. Cycle de Vie et Fonctionnement
 
-Le firmware de la partition `recovery` est une application de secours :
-1.  Il essaie de se connecter au Wi-Fi.
-2.  En cas d'échec, il crée son propre Point d'Accès (AP) auquel vous pouvez vous connecter.
-3.  Il lance un serveur web sur le port 80.
-4.  En accédant à l'adresse IP de l'ESP32, vous verrez une page web simple "ESP Recovery" avec un formulaire pour téléverser un nouveau fichier de firmware (`.bin`).
+### Étape 1 : Le Flashage Initial ("Le Socle")
+Flashez GuardianOTA une seule fois sur la partition de secours :
+```bash
+# Dans platformio.ini
+board_upload.offset_address = 0x20000
+# Commande de flash
+pio run -t upload
+```
 
-### 3.3. Mise à Jour OTA
+### Étape 2 : L'Installation de l'Application
+L'ESP32 démarre sur GuardianOTA. Connectez-vous au Wi-Fi `ESP_RECOVERY_AP` (Portail Captif automatique) et uploadez votre `firmware.bin` métier via l'interface web.
 
-Depuis l'interface web du mode `recovery` (qui est le firmware actuellement en cours d'exécution), vous pouvez flasher votre première application "principale" :
-1.  Compilez votre firmware principal.
-2.  Via le formulaire web, téléversez le fichier `firmware.bin` généré.
-3.  Le firmware de `recovery` va écrire ce binaire dans la partition `ota_0` (ou `ota_1` si `ota_0` est déjà utilisée).
-4.  Une fois l'upload terminé, l'ESP32 redémarre. Le bootloader voit que la partition avec le nouveau firmware est maintenant valide et démarre dessus.
+## 6. Interface et Indicateurs d'État
 
-Le même processus s'applique pour les mises à jour suivantes (de `ota_0` vers `ota_1`, et vice-versa).
+GuardianOTA utilise une LED pour communiquer son état de survie :
 
-## 4. Comment Utiliser ce Projet / Intégration du Module GuardianOTA
+*   **🟡 Jaune (Flash court) :** Recherche active du Wi-Fi local.
+*   **🔵 Bleu (Clignotement lent) :** Mode Point d'Accès (AP) actif. **Portail Captif** prêt.
+*   **🟢 Vert (Fixe) :** Connecté ! (Wi-Fi OK ou utilisateur présent sur le portail captif).
 
-Ce projet sert désormais de **template** et de **Module GuardianOTA** pour vos futurs projets ESP32. Il démontre une architecture robuste et fournit les composants réutilisables.
+## 7. Configuration (main.cpp du Recovery)
 
-### Prérequis
-- [PlatformIO IDE](https://platformio.org/)
+```cpp
+// Pin, Mode RGB, Luminosité (0-255), Durée du flash (ms)
+GuardianOTA ota_system(48, true, 20, 20); 
 
-### 4.1. Utilisation du Projet en Standalone (comme exemple)
+void setup() {
+    ota_system.begin(); 
+}
 
-Pour compiler et flasher ce projet tel quel (ce qui installera le firmware de secours sur la partition `recovery`):
+void loop() {
+    ota_system.loop(); 
+}
+```
 
-1.  **Clonez ou téléchargez ce projet.**
-2.  **Ouvrez le projet dans PlatformIO.**
-3.  **Compilez et flashez sur la partition `recovery` :**
-    ```bash
-    pio run -t upload
-    ```
-    Cela va flasher le firmware de secours sur votre ESP32 à l'adresse `0x20000`.
-4.  **Flashing de votre première application principale via OTA :**
-    - À ce stade, le firmware de `recovery` tourne sur l'ESP32. Connectez-vous à son adresse IP.
-    - Compilez votre application (par exemple, le code modifié de ce projet) SANS la flasher directement :
-    ```bash
-    pio run
-    ```
-    - Cherchez le binaire généré dans le répertoire `.pio/build/<NOM_ENVIRONNEMENT_DE_LA_CARTE>/firmware.bin` (remplacez `<NOM_ENVIRONNEMENT_DE_LA_CARTE>` par le nom de votre carte, ex: `4d_systems_esp32s3_gen4_r8n16`).
-    - Via l'interface web de `recovery`, téléversez ce fichier `firmware.bin`.
-    - L'appareil redémarrera sur votre nouvelle application dans la partition `ota_0`.
+## 8. Structure du Projet
 
-### 4.2. Intégration du Module GuardianOTA dans un Nouveau Projet
+- **/src & /include :** Le cœur du framework de résilience.
+- **partitions.csv :** La définition vitale pour séparer le secours du métier.
+- **platformio.ini :** Ciblage de la partition `recovery` (0x20000).
 
-Pour bénéficier de cette architecture robuste dans un nouveau projet ESP32, suivez ces étapes :
-
-1.  **Copiez les Fichiers du Module :**
-    *   Copiez le fichier `include/guardian_ota.h` depuis ce projet vers le dossier `include/` de votre nouveau projet.
-    *   Copiez le fichier `src/guardian_ota.cpp` depuis ce projet vers le dossier `src/` de votre nouveau projet.
-    *   Copiez le fichier `partitions.csv` depuis ce projet vers la racine de votre nouveau projet.
-
-2.  **Modifiez votre `platformio.ini` :**
-    Ouvrez le fichier `platformio.ini` de votre nouveau projet et ajoutez ou modifiez les lignes suivantes sous votre section `[env:...]` pour la carte ESP32 ciblée :
-
-    ```ini
-    board_build.partitions = partitions.csv
-    upload_flags = --offset 0x20000
-    lib_deps =
-        # Ajoutez cette ligne si vous ne l'avez pas déjà (nécessaire pour WebServer)
-        https://github.com/espressif/arduino-esp32.git#2.0.14
-        # Ajoutez les autres dépendances de votre projet ici
-    ```
-    *   `board_build.partitions = partitions.csv` : Indique à PlatformIO d'utiliser la table de partition personnalisée. **C'est crucial pour l'architecture de résilience.**
-    *   `upload_flags = --offset 0x20000` : Ces flags sont nécessaires pour flasher initialement votre firmware dans la partition `recovery` (adresse `0x20000`). Une fois que le premier firmware est flashé en recovery, les mises à jour suivantes se feront par OTA dans les partitions `ota_0` ou `ota_1`.
-    *   `lib_deps` : Assurez-vous d'avoir la bibliothèque `arduino-esp32` dans vos dépendances, car elle contient la classe `WebServer` utilisée par le module `GuardianOTA`.
-
-3.  **Utilisation dans votre `main.cpp` :**
-    Votre fichier `src/main.cpp` du nouveau projet sera très simple. Il inclura la classe `GuardianOTA`, l'instanciera et appellera ses méthodes `begin()` et `loop()` :
-
-    ```cpp
-    #include <Arduino.h>
-    #include "guardian_ota.h"
-
-    GuardianOTA guardian_ota_system;
-
-    void setup() {
-        // Initialisation de la communication série et du système OTA.
-        // La gestion du WiFi et du serveur web pour l'OTA est gérée par guardian_ota_system.begin().
-        guardian_ota_system.begin();
-
-        // --- Votre code d'initialisation spécifique à l'application ira ici ---
-        // Par exemple :
-        // pinMode(LED_BUILTIN, OUTPUT);
-    }
-
-    void loop() {
-        // Gère les requêtes du serveur web pour l'OTA.
-        guardian_ota_system.loop();
-
-        // --- Votre boucle principale d'application ira ici ---
-        // Par exemple :
-        // digitalWrite(LED_BUILTIN, HIGH);
-        // delay(1000);
-        // digitalWrite(LED_BUILTIN, LOW);
-        // delay(1000);
-    }
-    ```
-
-4.  **Processus de Flashage pour le Nouveau Projet :**
-
-    *   **Premier Flashage (`recovery` firmware) :**
-        *   Compilez et téléchargez votre nouveau projet pour la première fois en utilisant les `upload_flags` définis dans `platformio.ini`.
-        *   ```bash
-            pio run -t upload
-            ```
-        *   Cela installera votre application (le firmware de secours intégré avec votre `main.cpp`) dans la partition `recovery`.
-
-    *   **Mises à Jour OTA Ultérieures :**
-        *   Une fois que votre ESP32 fonctionne avec le firmware `recovery`, vous pouvez effectuer des mises à jour OTA.
-        *   Modifiez votre code d'application.
-        *   Compilez votre nouveau firmware (SANS le flasher directement) :
-            ```bash
-            pio run
-            ```
-        *   Localisez le fichier `.bin` généré dans votre dossier `.pio/build/<NOM_ENVIRONNEMENT_DE_LA_CARTE>/firmware.bin`.
-        *   Accédez à l'adresse IP de votre ESP32 dans un navigateur web (soit via le réseau WiFi configuré, soit via son Point d'Accès de secours `AP_SSID`) et utilisez le formulaire d'upload pour téléverser le nouveau `firmware.bin`.
-        *   L'appareil redémarrera avec votre application mise à jour.
-
-## 5. Évolutions Possibles (Qualité Industrielle)
-
-Cette architecture est une fondation robuste. Pour une utilisation en production industrielle, les améliorations suivantes sont recommandées :
-
-- **Signature du Firmware :** Signez cryptographiquement vos binaires pour que l'ESP32 ne puisse accepter que des mises à jour authentiques et non modifiées.
-- **Communication Sécurisée (HTTPS) :** Protégez le transfert du firmware en utilisant une connexion chiffrée TLS sur le serveur web de mise à jour.
-- **Auto-tests Avancés :** Dans votre application principale, avant de vous marquer comme "valide", effectuez des tests critiques (connexion à vos serveurs, lecture de capteurs importants, etc.) pour garantir une mise à jour 100% fonctionnelle.
-
-## 6. Structure du Projet
-
-- **/src:** Fichiers sources `.cpp` de l'application, incluant `main.cpp` et `guardian_ota.cpp`.
-- **/include:** Fichiers d'en-tête `.h` correspondants, incluant `guardian_ota.h`.
-- **/lib:** Pour les bibliothèques spécifiques au projet.
-- **platformio.ini:** Fichier de configuration principal de PlatformIO.
-- **partitions.csv:** Définition de la table des partitions.
-
-## 7. Licence
-
-Ce projet est distribué sous la licence MIT par **Kyoaku**. Voir le fichier [LICENSE](LICENSE) pour plus de détails. Vous êtes libre de vous approprier le projet, de l'améliorer et d'y contribuer.
+---
+Distribué sous licence MIT par **Kyoaku**.
+Lien GitHub : [https://github.com/kyoaku/esp-guardianota](https://github.com/kyoaku/esp-guardianota)
