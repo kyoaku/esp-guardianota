@@ -1,126 +1,91 @@
-# ESP32 - GUARDIAN_OTA (Framework de Résilience)
+# GuardianOTA
 
-## 1. Philosophie du Projet
+GuardianOTA is a modular, non-blocking PlatformIO library for ESP32 and ESP8266 designed to provide a robust OTA update mechanism, hardware and software watchdog capabilities, and firmware rollback features.
 
-**GuardianOTA** n'est pas une simple bibliothèque de mise à jour ; c'est un **socle de survie** (Recovery Layer) pour vos projets ESP32. 
+## Features
 
-L'idée centrale est le **cloisonnement total** : le système de secours (GuardianOTA) réside dans une partition isolée (`recovery`), tandis que votre application métier vit dans les partitions `ota_0` et `ota_1`. Si votre application métier crash, bugue ou perd sa connexion, le "Gardien" est toujours là, prêt à reprendre la main pour permettre une réparation à distance.
+- **Modular Architecture**: Only use the features you need (OTA, Watchdog, Rollback).
+- **Non-blocking**: Designed to be integrated directly into your `loop()` without using `delay()` or blocking loops.
+- **Network Agnostic**: Does not manage WiFi or Ethernet connections directly. Bring your own network stack (WiFi, Ethernet, LTE, etc.).
+- **ESP32 First**: Takes advantage of `esp_task_wdt` and ESP-IDF OTA rollback features. Secondary support for ESP8266.
+- **Integrated Logging**: Modular logging system to route library logs to Serial or your own backend.
 
-## 2. Architecture de Cloisonnement (Air-Gap Logiciel)
+## Installation
 
-La robustesse repose sur la table de partitions (`partitions.csv`) :
+Add `GuardianOTA` to your `platformio.ini`:
 
-*   **Partition `recovery` (Factory) :** Contient le Framework GuardianOTA. C'est l'environnement de secours "invulnérable".
-*   **Partitions `ota_0` / `ota_1` (Application métier) :** Ici vit votre code final. **Liberté totale** (votre propre serveur, vos pins, votre logique).
-*   **Partition `otadata` :** L'aiguilleur qui indique au bootloader sur quelle partition démarrer.
-
-
-## 3. Sécurité et auto-correction
-
-Le système intègre une double protection pour garantir l'intégrité de vos mises à jour :
-
-### Double Filtrage des Uploads
-1.  **Frontend (UI)** : Une vérification JavaScript bloque tout fichier n'ayant pas l'extension `.bin`.
-2.  **Backend (Lib)** : Le framework vérifie le **Magic Byte (`0xE9`)** au tout début du transfert. Si le fichier n'est pas un binaire Espressif valide, l'upload est instantanément rejeté.
-
-### Architecture Auto-Correctrice
-Même si un fichier corrompu ou malveillant parvenait à contourner ces sécurités :
-*   **Échec du Boot** : Au redémarrage, le bootloader détectera que la partition OTA ne contient pas d'application bootable valide (checksum/signature incorrects).
-*   **Fallback Automatique** : Ne trouvant aucune application métier fonctionnelle, l'ESP32 se rabattra **automatiquement** sur la partition `recovery` (GuardianOTA).
-*   **Réparation Infaillible** : Vous retrouverez toujours l'interface de secours pour écraser le fichier erroné par un firmware correct. **L'appareil est virtuellement impossible à "bricker".**
-
-
-## 4. Comment activer le mode recovery manuellement ?
-
-C'est une étape capitale pour le développement : comment quitter votre application principale pour revenir à l'interface de GuardianOTA et faire une nouvelle mise à jour OTA ?
-
-### Méthode : La fonction `forceRecoveryMode()`
-Ajoutez ce snippet dans votre application principale (`ota_0`/`ota_1`). Vous pouvez alors déclencher le retour en secours via n'importe quel événement.
-
-```cpp
-#include "esp_ota_ops.h"
-
-// Fonction à copier-coller dans votre application principale (OTA_0 ou OTA_1)
-void forceRecoveryMode() {
-    const esp_partition_t* factory_partition = esp_partition_find_first(
-        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL
-    );
-
-    if (factory_partition != NULL) {
-        // Indique au bootloader de démarrer sur la partition Recovery au prochain reboot
-        esp_ota_set_boot_partition(factory_partition);
-        ESP.restart();
-    }
-}
+```ini
+lib_deps =
+    GuardianOTA
 ```
 
-### Exemples d'usages concrets :
+*(Note: Currently, you can point directly to this repository or copy it into your `lib/` folder).*
 
-#### A. Via un bouton physique "Maintenance"
-Utile pour un accès direct sur l'appareil sans passer par le réseau.
-```cpp
-void setup() {
-    pinMode(14, INPUT_PULLUP); // Bouton relié au GPIO 14
-    if (digitalRead(14) == LOW) {
-        forceRecoveryMode(); // On force le mode recovery si le bouton est pressé
-    }
-}
-```
+## Usage
 
-#### B. Via votre propre interface Web (Admin Dashboard)
-Si vous avez créé votre propre serveur web dans l'application principale, vous pouvez ajouter une route pour déclencher le mode recovery à distance.
-```cpp
-// Exemple avec WebServer.h
-server.on("/admin/maintenance", HTTP_GET, []() {
-    server.send(200, "text/plain", "Rebooting to Recovery Mode...");
-    delay(1000);
-    forceRecoveryMode();
-});
-```
-
-## 5. Cycle de Vie et Fonctionnement
-
-### Étape 1 : Le Flashage Initial ("Le Socle")
-Flashez GuardianOTA une seule fois sur la partition de secours :
-```bash
-# Dans platformio.ini
-board_upload.offset_address = 0x20000
-# Commande de flash
-pio run -t upload
-```
-
-### Étape 2 : L'Installation de l'Application
-L'ESP32 démarre sur GuardianOTA. Connectez-vous au Wi-Fi `ESP_RECOVERY_AP` (Portail Captif automatique) et uploadez votre `firmware.bin` métier via l'interface web.
-
-## 6. Interface et Indicateurs d'État
-
-GuardianOTA utilise une LED pour communiquer son état de survie :
-
-*   **🟡 Jaune (Flash court) :** Recherche active du Wi-Fi local.
-*   **🔵 Bleu (Clignotement lent) :** Mode Point d'Accès (AP) actif. **Portail Captif** prêt.
-*   **🟢 Vert (Fixe) :** Connecté ! (Wi-Fi OK ou utilisateur présent sur le portail captif).
-
-## 7. Configuration (main.cpp du Recovery)
+### Minimal Example
 
 ```cpp
-// Pin, Mode RGB, Luminosité (0-255), Durée du flash (ms)
-GuardianOTA ota_system(48, true, 20, 20); 
+#include <Arduino.h>
+#include <GuardianOTA.h>
+
+GuardianOTA guardian;
 
 void setup() {
-    ota_system.begin(); 
+    Serial.begin(115200);
+    guardian.begin(); // Initializes with default settings (Watchdog + OTA server on port 80)
 }
 
 void loop() {
-    ota_system.loop(); 
+    guardian.handle(); // Non-blocking handle
 }
 ```
 
-## 8. Structure du Projet
+### Advanced Configuration
 
-- **/src & /include :** Le cœur du framework de résilience.
-- **partitions.csv :** La définition vitale pour séparer le secours du métier.
-- **platformio.ini :** Ciblage de la partition `recovery` (0x20000).
+```cpp
+#include <Arduino.h>
+#include <WiFi.h>
+#include <GuardianOTA.h>
 
----
-Distribué sous licence MIT par **Kyoaku**.
-Lien GitHub : [https://github.com/kyoaku/esp-guardianota](https://github.com/kyoaku/esp-guardianota)
+GuardianOTA guardian;
+
+void setup() {
+    Serial.begin(115200);
+    
+    // Connect to your network
+    WiFi.begin("SSID", "PASSWORD");
+    while (WiFi.status() != WL_CONNECTED) { delay(100); }
+    
+    GuardianConfig config;
+    config.autoRollback = true;
+    config.useStatusLed = true;
+    config.ledPin = 48; // Built-in NeoPixel on some boards
+    
+    // Initialize GuardianOTA
+    guardian.begin(config);
+}
+
+void loop() {
+    guardian.handle();
+    guardian.feed(); // Feed the watchdog manually if needed
+}
+```
+
+## Modules
+
+### HTTP Server OTA
+GuardianOTA hosts an HTTP Server for OTA uploads (port 80 by default). Once the network is connected, navigate to the ESP's IP address to upload a new `.bin` firmware file. It verifies the Magic Byte (0xE9) before flashing.
+
+### Watchdog
+For ESP32, it automatically configures the `esp_task_wdt` hardware watchdog to prevent system freezes. For ESP8266, it uses the built-in software watchdog. Use `guardian.feed()` in your `loop()` to reset the timer.
+
+### Rollback (ESP32 Only)
+If `autoRollback` is enabled, GuardianOTA will mark the firmware as valid upon a successful boot. If the new OTA firmware crashes before `guardian.begin()` can be called, the ESP32 will automatically roll back to the previous partition on the next boot.
+
+## Limitations on ESP8266
+- Hardware Watchdog acts differently and uses `ESP.wdtEnable()`.
+- Rollback functionality is not natively supported in the same way as ESP-IDF, so the Rollback module simply logs a warning.
+
+## License
+MIT
