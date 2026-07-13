@@ -1,27 +1,155 @@
-#include "HttpServerOtaProvider.h"
+/**
+ * @file guardian_ota.cpp
+ * @author Kyoaku
+ */
 
-HttpServerOtaProvider::HttpServerOtaProvider(Logger* logger, uint16_t port) 
-    : _server(port), _logger(logger), _port(port) {}
+#include "guardian_ota.h"
+#include <Arduino.h>
 
-HttpServerOtaProvider::~HttpServerOtaProvider() {}
+GuardianOTA::GuardianOTA(int ledPin, bool isRgb, uint8_t brightness, uint16_t flashDuration) 
+    : _server(80), 
+      _pixel(NEOPIXEL_COUNT, ledPin, NEO_GRB + NEO_KHZ800), 
+      _ledPin(ledPin),
+      _brightness(brightness),
+      _flashDuration(flashDuration),
+      _isRgb(isRgb),
+      _isApMode(false), 
+      _isStaConnected(false),
+      _lastBlinkTime(0), 
+      _ledState(false) {
+}
 
-void HttpServerOtaProvider::begin() {
-    _server.on("/", std::bind(&HttpServerOtaProvider::_handleRoot, this));
-    _server.onNotFound(std::bind(&HttpServerOtaProvider::_handleNotFound, this));
+void GuardianOTA::setWiFiCredentials(const String& ssid, const String& password) {
+    Preferences prefs;
+    prefs.begin(WIFI_NAMESPACE, false);
+    prefs.putString("ssid", ssid);
+    prefs.putString("password", password);
+    prefs.end();
+}
+
+bool GuardianOTA::setAccessPointCredentials(const String& ssid, const String& password) {
+    if (ssid.isEmpty() || (!password.isEmpty() && password.length() < 8)) {
+        return false;
+    }
+
+    _apSsid = ssid;
+    _apPassword = password;
+    return true;
+}
+
+void GuardianOTA::begin() {
+    Serial.begin(115200);
+    delay(2000); 
+    Serial.println("\n\n[SYSTEM] --- GuardianOTA Booting ---");
+    
+    if (_isRgb) {
+        _pixel.begin();
+        _pixel.setBrightness(_brightness); 
+        _pixel.show();
+    } else {
+        pinMode(_ledPin, OUTPUT);
+        digitalWrite(_ledPin, LOW);
+    }
+    Serial.flush();
+
+    if (!_wifiConnect()) {
+        _wifiStartAp();
+    }
+
+    _server.on("/", std::bind(&GuardianOTA::_handleRoot, this));
+    _server.onNotFound(std::bind(&GuardianOTA::_handleNotFound, this));
     
     _server.on("/update", HTTP_POST,
-               std::bind(&HttpServerOtaProvider::_otaFinalize, this),
-               std::bind(&HttpServerOtaProvider::_otaHandleUpload, this));
-               
+               std::bind(&GuardianOTA::_otaFinalize, this),
+               std::bind(&GuardianOTA::_otaHandleUpload, this));
     _server.begin();
-    if (_logger) _logger->log(GUARDIAN_LOG_INFO, "HTTP OTA Server Ready.");
+    Serial.println("[SYSTEM] OTA Server Ready (Captive Portal active).");
+    Serial.flush();
 }
 
-void HttpServerOtaProvider::handle() {
+void GuardianOTA::loop() {
     _server.handleClient();
+    
+    if (_isApMode) {
+        _dnsServer.processNextRequest();
+        if (WiFi.softAPgetStationNum() > 0) {
+            _setPixelColor(_pixel.Color(0, 255, 0)); 
+        } else {
+            _blink(_pixel.Color(0, 0, 255), 1000); 
+        }
+    } else if (_isStaConnected) {
+        _setPixelColor(_pixel.Color(0, 255, 0)); 
+    }
 }
 
-void HttpServerOtaProvider::_handleRoot() {
+void GuardianOTA::_setPixelColor(uint32_t color) {
+    if (_isRgb) {
+        _pixel.setPixelColor(0, color);
+        _pixel.show();
+    } else {
+        digitalWrite(_ledPin, color > 0 ? HIGH : LOW);
+    }
+}
+
+void GuardianOTA::_blink(uint32_t color, unsigned long interval) {
+    unsigned long now = millis();
+    if (now - _lastBlinkTime >= interval) {
+        _lastBlinkTime = now;
+        _setPixelColor(color);
+    } else if (now - _lastBlinkTime >= _flashDuration) {
+        _setPixelColor(0);
+    }
+}
+
+bool GuardianOTA::_wifiConnect() {
+    Preferences prefs;
+    prefs.begin(WIFI_NAMESPACE, true);
+    if (!prefs.isKey("ssid")) {
+        Serial.println("[WIFI] No SSID found.");
+        prefs.end();
+        return false;
+    }
+    String ssid = prefs.getString("ssid", "");
+    String password = prefs.getString("password", "");
+    prefs.end();
+
+    Serial.printf("[WIFI] Connecting to: %s\n", ssid.c_str());
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssid.c_str(), password.c_str());
+
+    unsigned long startAttempt = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < STA_TIMEOUT_MS) {
+        _blink(_pixel.Color(255, 150, 0), 400); 
+        if (millis() % 1000 < 50) Serial.print(".");
+        delay(50);
+        yield();
+    }
+    Serial.println();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        _isStaConnected = true;
+        _setPixelColor(_pixel.Color(0, 255, 0)); 
+        Serial.print("[WIFI] Connected! IP: ");
+        Serial.println(WiFi.localIP());
+        return true;
+    }
+    return false;
+}
+
+void GuardianOTA::_wifiStartAp() {
+    if (_apSsid.isEmpty()) {
+        Serial.println("[WIFI] AP configuration missing. Call setAccessPointCredentials() before begin().");
+        return;
+    }
+
+    _isApMode = true;
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(_apSsid.c_str(), _apPassword.c_str());
+    _dnsServer.start(53, "*", WiFi.softAPIP());
+    Serial.println("[WIFI] AP Mode started.");
+}
+
+void GuardianOTA::_handleRoot() {
     String html = "<!DOCTYPE html><html><head>"
                   "<meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                   "<title>ESP Guardian Recovery</title>"
@@ -91,24 +219,24 @@ void HttpServerOtaProvider::_handleRoot() {
     _server.send(200, "text/html", html);
 }
 
-void HttpServerOtaProvider::_handleNotFound() {
+void GuardianOTA::_handleNotFound() {
     _server.sendHeader("Location", "/", true);
     _server.send(302, "text/plain", "");
 }
 
-void HttpServerOtaProvider::_otaHandleUpload() {
+void GuardianOTA::_otaHandleUpload() {
     HTTPUpload& upload = _server.upload();
     if (upload.status == UPLOAD_FILE_START) {
-        if (_logger) _logger->log(GUARDIAN_LOG_INFO, "OTA Update Starting...");
+        Serial.println("[OTA] Update Starting...");
     } else if (upload.status == UPLOAD_FILE_WRITE) {
+        // Sécurité Universelle : On vérifie que le premier octet est 0xE9 (Magic Byte Espressif)
         if (Update.progress() == 0 && upload.currentSize > 0) {
-            // Magic Byte verification (0xE9 for Espressif)
             if (upload.buf[0] != 0xE9) {
-                if (_logger) _logger->log(GUARDIAN_LOG_ERROR, "OTA Error: Not a valid ESP firmware (Magic Byte 0xE9 missing)!");
-                return;
+                Serial.println("[OTA] Error: Not a valid ESP firmware (Magic Byte 0xE9 missing)!");
+                return; // On ignore la suite
             }
             if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-                if (_logger) _logger->log(GUARDIAN_LOG_ERROR, "OTA Error: Update.begin failed!");
+                 Serial.println("[OTA] Error: Update.begin failed!");
             }
         }
         if (!Update.hasError()) {
@@ -116,27 +244,16 @@ void HttpServerOtaProvider::_otaHandleUpload() {
         }
     } else if (upload.status == UPLOAD_FILE_END) {
         if (Update.end(true)) {
-            if (_logger) _logger->log(GUARDIAN_LOG_INFO, "OTA Success!");
+            Serial.println("[OTA] Success!");
         } else {
-            if (_logger) _logger->log(GUARDIAN_LOG_ERROR, "OTA Error: Update.end failed!");
+            Serial.println("[OTA] Error: Update.end failed!");
         }
     }
 }
 
-void HttpServerOtaProvider::_otaFinalize() {
+void GuardianOTA::_otaFinalize() {
     _server.sendHeader("Connection", "close");
     _server.send(200, "text/plain", Update.hasError() ? "FAIL" : "OK");
-    
-    // Give the client some time to receive the response before restarting
-    // However, since we can't use delay() according to rules, we'll need to handle the restart non-blockingly,
-    // or just use delay here because restarting is the final action.
-    // The instructions say "interdiction d'utiliser delay dans les modules principaux".
-    // For now, I'll use a millis() approach if possible, but during finalize we can just restart.
-    // Let's use delay for 100ms just to ensure the packet is sent, or a flag.
-    // Given the constraints, let's schedule a restart.
-    delay(500); // Exception: system is restarting anyway.
-    
-    if (!Update.hasError()) {
-        ESP.restart();
-    }
+    delay(1000);
+    if (!Update.hasError()) ESP.restart();
 }

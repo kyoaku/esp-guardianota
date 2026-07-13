@@ -1,91 +1,98 @@
-# GuardianOTA
+# ESP GuardianOTA
 
-GuardianOTA is a modular, non-blocking PlatformIO library for ESP32 and ESP8266 designed to provide a robust OTA update mechanism, hardware and software watchdog capabilities, and firmware rollback features.
-
-## Features
-
-- **Modular Architecture**: Only use the features you need (OTA, Watchdog, Rollback).
-- **Non-blocking**: Designed to be integrated directly into your `loop()` without using `delay()` or blocking loops.
-- **Network Agnostic**: Does not manage WiFi or Ethernet connections directly. Bring your own network stack (WiFi, Ethernet, LTE, etc.).
-- **ESP32 First**: Takes advantage of `esp_task_wdt` and ESP-IDF OTA rollback features. Secondary support for ESP8266.
-- **Integrated Logging**: Modular logging system to route library logs to Serial or your own backend.
+Bibliothèque PlatformIO pour installer un environnement de récupération ESP32 dans
+une partition `factory`. GuardianOTA fournit un portail captif et une interface Web
+permettant de téléverser le firmware métier dans les partitions OTA.
 
 ## Installation
 
-Add `GuardianOTA` to your `platformio.ini`:
+Ajoutez la dépendance Git au `platformio.ini` de votre projet de récupération :
 
 ```ini
+[env:recovery]
+platform = espressif32
+board = 4d_systems_esp32s3_gen4_r8n16
+framework = arduino
+board_build.partitions = partitions.csv
+board_upload.offset_address = 0x20000
 lib_deps =
-    GuardianOTA
+    https://github.com/kyoaku/esp-guardianota.git
 ```
 
-*(Note: Currently, you can point directly to this repository or copy it into your `lib/` folder).*
+`library.json` déclare automatiquement la dépendance `Adafruit NeoPixel` : elle
+ne doit donc pas être ajoutée séparément.
 
-## Usage
+Copiez aussi la table de partitions fournie par
+[`examples/basic/partitions.csv`](examples/basic/partitions.csv) dans votre projet,
+ou adaptez-la à la taille de flash de votre carte. L'offset `0x20000` correspond à
+la partition `recovery` de cette table.
 
-### Minimal Example
+## Utilisation minimale
+
+L'instanciation tient en une ligne :
 
 ```cpp
 #include <Arduino.h>
-#include <GuardianOTA.h>
+#include <guardian_ota.h>
 
 GuardianOTA guardian;
 
 void setup() {
-    Serial.begin(115200);
-    guardian.begin(); // Initializes with default settings (Watchdog + OTA server on port 80)
+    guardian.setAccessPointCredentials("ESP_RECOVERY_AP", "12345678");
+    guardian.begin();
 }
 
 void loop() {
-    guardian.handle(); // Non-blocking handle
+    guardian.loop();
 }
 ```
 
-### Advanced Configuration
+`setup()` et `loop()` restent nécessaires : ce sont les points d'entrée imposés
+par le framework Arduino. Pour une LED différente, utilisez par exemple
+`GuardianOTA guardian(48, true, 20, 20);`.
+
+Configurez le point d'accès de récupération avant `begin()` avec
+`setAccessPointCredentials()`. Un mot de passe vide crée un AP ouvert ; sinon il
+doit comporter au moins huit caractères. Pour rejoindre aussi un Wi-Fi existant,
+enregistrez les identifiants avant `begin()` :
 
 ```cpp
-#include <Arduino.h>
-#include <WiFi.h>
-#include <GuardianOTA.h>
-
 GuardianOTA guardian;
 
 void setup() {
-    Serial.begin(115200);
-    
-    // Connect to your network
-    WiFi.begin("SSID", "PASSWORD");
-    while (WiFi.status() != WL_CONNECTED) { delay(100); }
-    
-    GuardianConfig config;
-    config.autoRollback = true;
-    config.useStatusLed = true;
-    config.ledPin = 48; // Built-in NeoPixel on some boards
-    
-    // Initialize GuardianOTA
-    guardian.begin(config);
-}
-
-void loop() {
-    guardian.handle();
-    guardian.feed(); // Feed the watchdog manually if needed
+    guardian.setAccessPointCredentials("ESP_RECOVERY_AP", "12345678");
+    guardian.setWiFiCredentials("MonWiFi", "mon-mot-de-passe");
+    guardian.begin();
 }
 ```
 
-## Modules
+Les identifiants Wi-Fi sont stockés dans la NVS de l'ESP32 et restent disponibles
+après un redémarrage. Les identifiants du point d'accès sont volontairement fournis
+par le code client à chaque démarrage. Les valeurs par défaut de la LED sont dans
+[`include/config.h`](include/config.h).
 
-### HTTP Server OTA
-GuardianOTA hosts an HTTP Server for OTA uploads (port 80 by default). Once the network is connected, navigate to the ESP's IP address to upload a new `.bin` firmware file. It verifies the Magic Byte (0xE9) before flashing.
+## Retour au mode recovery depuis l'application métier
 
-### Watchdog
-For ESP32, it automatically configures the `esp_task_wdt` hardware watchdog to prevent system freezes. For ESP8266, it uses the built-in software watchdog. Use `guardian.feed()` in your `loop()` to reset the timer.
+Depuis un firmware installé dans `ota_0` ou `ota_1`, sélectionnez la partition
+factory avant de redémarrer :
 
-### Rollback (ESP32 Only)
-If `autoRollback` is enabled, GuardianOTA will mark the firmware as valid upon a successful boot. If the new OTA firmware crashes before `guardian.begin()` can be called, the ESP32 will automatically roll back to the previous partition on the next boot.
+```cpp
+#include <esp_ota_ops.h>
 
-## Limitations on ESP8266
-- Hardware Watchdog acts differently and uses `ESP.wdtEnable()`.
-- Rollback functionality is not natively supported in the same way as ESP-IDF, so the Rollback module simply logs a warning.
+void forceRecoveryMode() {
+    const esp_partition_t* recovery = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+    if (recovery != nullptr) {
+        esp_ota_set_boot_partition(recovery);
+        ESP.restart();
+    }
+}
+```
 
-## License
-MIT
+## Développement de la bibliothèque
+
+Un projet exemple complet est disponible dans [`examples/basic`](examples/basic).
+Depuis ce dossier, lancez `pio run` ou `pio run -t upload`; il référence la
+bibliothèque locale située à la racine du dépôt via une dépendance `file://`.
+
+Distribué sous licence MIT par Kyoaku.

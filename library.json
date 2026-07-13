@@ -1,21 +1,21 @@
 {
-  "name": "GuardianOTA",
-  "version": "0.1.0",
-  "description": "Modular, non-blocking PlatformIO library for ESP32/ESP8266 OTA, Watchdog, and Recovery.",
-  "keywords": ["ota", "watchdog", "recovery", "esp32", "esp8266"],
+  "name": "ESP GuardianOTA",
+  "version": "1.0.0",
+  "description": "ESP32 recovery firmware with captive portal and OTA A/B update support.",
+  "keywords": ["esp32", "ota", "recovery", "captive-portal"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kyoaku/esp-guardianota.git"
+  },
   "authors": [
     {
-      "name": "Kyoaku",
-      "maintainer": true
+      "name": "Kyoaku"
     }
   ],
   "license": "MIT",
   "frameworks": ["arduino"],
-  "platforms": ["espressif32", "espressif8266"],
-  "dependencies": {},
-  "build": {
-    "flags": [
-      "-I src"
-    ]
+  "platforms": ["espressif32"],
+  "dependencies": {
+    "adafruit/Adafruit NeoPixel": "^1.12.0"
   }
 }
